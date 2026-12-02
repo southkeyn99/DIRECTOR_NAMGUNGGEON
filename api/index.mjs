@@ -1,9 +1,8 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import app from '../server.ts';
+import app from '../server/app.mjs';
 
-export default function handler(req: IncomingMessage, res: ServerResponse): void {
+export default function handler(req, res) {
   try {
-    app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
+    return app(req, res);
   } catch (err) {
     console.error('Vercel handler invocation error:', err);
     if (!res.headersSent) {

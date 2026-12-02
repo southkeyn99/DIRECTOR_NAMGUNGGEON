@@ -1,77 +1,12 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  PortfolioData,
-  Project,
-  DirectorInfo,
-  HeroConfig,
-  HomeSectionsConfig,
-  FooterConfig,
-  SiteSettings,
-  NavMenuItem,
-  MediaAsset
-} from '../types.ts';
-import { DEFAULT_SEED } from './default-seed.ts';
+import { DEFAULT_SEED } from './default-seed.mjs';
 
-export interface StoredMediaAssetRow {
-  id: string;
-  filename: string;
-  originalName: string;
-  url: string;
-  mimeType: string;
-  mediaType: 'image' | 'video';
-  sizeBytes: number;
-  compressed: boolean;
-  createdAt: string;
-}
-
-export interface PortfolioStore {
-  readonly backend: 'sqlite' | 'json';
-  getPortfolioData(includePrivate: boolean): PortfolioData;
-  upsertSiteConfig(entries: Array<{ key: string; value: unknown }>, updatedAt: string): void;
-  getNextProjectSortOrder(): number;
-  createProject(project: Project, updatedAt: string): void;
-  getProjectMeta(id: string): { id: string; sortOrder: number } | undefined;
-  updateProject(project: Project, updatedAt: string): void;
-  deleteProject(id: string): boolean;
-  reorderProjects(orderedIds: string[], updatedAt: string): void;
-  replaceUrlReferences(oldUrl: string, newUrl: string, updatedAt: string): void;
-  getAdminAuth(): { passwordHash: string; passwordSalt: string } | undefined;
-  setAdminAuth(passwordHash: string, passwordSalt: string, updatedAt: string, insertOnly?: boolean): boolean;
-  getSession(tokenHash: string): { tokenHash: string; expiresAt: number } | undefined;
-  createSession(tokenHash: string, expiresAt: number, createdAt: number): void;
-  deleteSession(tokenHash: string): void;
-  pruneExpiredSessions(nowMs: number): void;
-  listMediaAssets(): MediaAsset[];
-  getMediaAsset(id: string): StoredMediaAssetRow | undefined;
-  insertMediaAsset(asset: StoredMediaAssetRow): void;
-  updateMediaAsset(
-    id: string,
-    updates: {
-      filename: string;
-      originalName?: string;
-      url: string;
-      mimeType: string;
-      mediaType?: 'image' | 'video';
-      sizeBytes: number;
-      compressed: boolean;
-      createdAt: string;
-    }
-  ): void;
-  deleteMediaAsset(id: string): void;
-}
-
-function replaceUrlsInPortfolioObjects(
-  oldUrl: string,
-  newUrl: string,
-  hero: HeroConfig | undefined,
-  director: DirectorInfo | undefined,
-  projects: Project[]
-): { heroChanged: boolean; directorChanged: boolean; changedProjectIds: Set<string> } {
+function replaceUrlsInPortfolioObjects(oldUrl, newUrl, hero, director, projects) {
   let heroChanged = false;
   let directorChanged = false;
-  const changedProjectIds = new Set<string>();
+  const changedProjectIds = new Set();
 
   if (hero) {
     if (hero.backgroundImageUrl === oldUrl) {
@@ -120,22 +55,9 @@ function replaceUrlsInPortfolioObjects(
   return { heroChanged, directorChanged, changedProjectIds };
 }
 
-interface SqlitePreparedStatement {
-  get(...params: unknown[]): unknown;
-  all(...params: unknown[]): unknown[];
-  run(...params: unknown[]): { changes: number };
-}
-
-interface SqliteDatabaseLike {
-  exec(sql: string): void;
-  prepare(sql: string): SqlitePreparedStatement;
-}
-
-class SqlitePortfolioStore implements PortfolioStore {
-  readonly backend = 'sqlite' as const;
-  private db: SqliteDatabaseLike;
-
-  constructor(db: SqliteDatabaseLike) {
+class SqlitePortfolioStore {
+  constructor(db) {
+    this.backend = 'sqlite';
     this.db = db;
     try {
       this.db.exec('PRAGMA journal_mode = WAL;');
@@ -183,9 +105,9 @@ class SqlitePortfolioStore implements PortfolioStore {
     this.seedIfEmpty();
   }
 
-  private seedIfEmpty(): void {
-    const configCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM site_config').get() as { cnt: number };
-    const projectCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM projects').get() as { cnt: number };
+  seedIfEmpty() {
+    const configCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM site_config').get();
+    const projectCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM projects').get();
     if (configCount.cnt > 0 && projectCount.cnt > 0) return;
 
     const now = new Date().toISOString();
@@ -224,22 +146,19 @@ class SqlitePortfolioStore implements PortfolioStore {
     }
   }
 
-  getPortfolioData(includePrivate: boolean): PortfolioData {
-    const rows = this.db.prepare('SELECT key, value FROM site_config').all() as Array<{
-      key: string;
-      value: string;
-    }>;
-    const map = new Map<string, unknown>();
+  getPortfolioData(includePrivate) {
+    const rows = this.db.prepare('SELECT key, value FROM site_config').all();
+    const map = new Map();
     for (const row of rows) {
       map.set(row.key, JSON.parse(row.value));
     }
 
-    const director = (map.get('director') as DirectorInfo) || DEFAULT_SEED.director;
-    const hero = (map.get('hero') as HeroConfig) || DEFAULT_SEED.hero;
-    const homeSections = (map.get('homeSections') as HomeSectionsConfig) || DEFAULT_SEED.homeSections;
-    const footer = (map.get('footer') as FooterConfig) || DEFAULT_SEED.footer;
-    const siteSettings = (map.get('siteSettings') as SiteSettings) || DEFAULT_SEED.siteSettings;
-    let navItems = ((map.get('navItems') as NavMenuItem[]) || DEFAULT_SEED.navItems)
+    const director = map.get('director') || DEFAULT_SEED.director;
+    const hero = map.get('hero') || DEFAULT_SEED.hero;
+    const homeSections = map.get('homeSections') || DEFAULT_SEED.homeSections;
+    const footer = map.get('footer') || DEFAULT_SEED.footer;
+    const siteSettings = map.get('siteSettings') || DEFAULT_SEED.siteSettings;
+    let navItems = (map.get('navItems') || DEFAULT_SEED.navItems)
       .slice()
       .sort((a, b) => a.order - b.order);
 
@@ -253,17 +172,10 @@ class SqlitePortfolioStore implements PortfolioStore {
           ? 'SELECT id, category, sort_order, is_public, is_featured_on_home, data FROM projects ORDER BY sort_order ASC'
           : 'SELECT id, category, sort_order, is_public, is_featured_on_home, data FROM projects WHERE is_public = 1 ORDER BY sort_order ASC'
       )
-      .all() as Array<{
-      id: string;
-      category: string;
-      sort_order: number;
-      is_public: number;
-      is_featured_on_home: number;
-      data: string;
-    }>;
+      .all();
 
-    const projects: Project[] = projectRows.map((row) => {
-      const parsed = JSON.parse(row.data) as Project;
+    const projects = projectRows.map((row) => {
+      const parsed = JSON.parse(row.data);
       return {
         ...parsed,
         id: row.id,
@@ -276,21 +188,19 @@ class SqlitePortfolioStore implements PortfolioStore {
     return { director, hero, homeSections, footer, siteSettings, navItems, projects };
   }
 
-  upsertSiteConfig(entries: Array<{ key: string; value: unknown }>, updatedAt: string): void {
+  upsertSiteConfig(entries, updatedAt) {
     const upsert = this.db.prepare('INSERT OR REPLACE INTO site_config (key, value, updated_at) VALUES (?, ?, ?)');
     for (const entry of entries) {
       upsert.run(entry.key, JSON.stringify(entry.value), updatedAt);
     }
   }
 
-  getNextProjectSortOrder(): number {
-    const row = this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS maxOrder FROM projects').get() as {
-      maxOrder: number;
-    };
+  getNextProjectSortOrder() {
+    const row = this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS maxOrder FROM projects').get();
     return row.maxOrder + 1;
   }
 
-  createProject(project: Project, updatedAt: string): void {
+  createProject(project, updatedAt) {
     const sortOrder = typeof project.sortOrder === 'number' ? project.sortOrder : 0;
     this.db
       .prepare(
@@ -308,15 +218,13 @@ class SqlitePortfolioStore implements PortfolioStore {
       );
   }
 
-  getProjectMeta(id: string): { id: string; sortOrder: number } | undefined {
-    const row = this.db.prepare('SELECT id, sort_order FROM projects WHERE id = ?').get(id) as
-      | { id: string; sort_order: number }
-      | undefined;
+  getProjectMeta(id) {
+    const row = this.db.prepare('SELECT id, sort_order FROM projects WHERE id = ?').get(id);
     if (!row) return undefined;
     return { id: row.id, sortOrder: row.sort_order };
   }
 
-  updateProject(project: Project, updatedAt: string): void {
+  updateProject(project, updatedAt) {
     const sortOrder = typeof project.sortOrder === 'number' ? project.sortOrder : 0;
     this.db
       .prepare(
@@ -335,30 +243,26 @@ class SqlitePortfolioStore implements PortfolioStore {
       );
   }
 
-  deleteProject(id: string): boolean {
+  deleteProject(id) {
     const result = this.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
     return result.changes > 0;
   }
 
-  reorderProjects(orderedIds: string[], updatedAt: string): void {
+  reorderProjects(orderedIds, updatedAt) {
     const stmt = this.db.prepare('UPDATE projects SET sort_order = ?, updated_at = ? WHERE id = ?');
     orderedIds.forEach((id, idx) => {
       stmt.run(idx, updatedAt, id);
     });
   }
 
-  replaceUrlReferences(oldUrl: string, newUrl: string, updatedAt: string): void {
-    const heroRow = this.db.prepare('SELECT value FROM site_config WHERE key = ?').get('hero') as
-      | { value: string }
-      | undefined;
-    const directorRow = this.db.prepare('SELECT value FROM site_config WHERE key = ?').get('director') as
-      | { value: string }
-      | undefined;
-    const hero = heroRow ? (JSON.parse(heroRow.value) as HeroConfig) : undefined;
-    const director = directorRow ? (JSON.parse(directorRow.value) as DirectorInfo) : undefined;
+  replaceUrlReferences(oldUrl, newUrl, updatedAt) {
+    const heroRow = this.db.prepare('SELECT value FROM site_config WHERE key = ?').get('hero');
+    const directorRow = this.db.prepare('SELECT value FROM site_config WHERE key = ?').get('director');
+    const hero = heroRow ? JSON.parse(heroRow.value) : undefined;
+    const director = directorRow ? JSON.parse(directorRow.value) : undefined;
 
-    const projectRows = this.db.prepare('SELECT id, data FROM projects').all() as Array<{ id: string; data: string }>;
-    const projects = projectRows.map((r) => JSON.parse(r.data) as Project);
+    const projectRows = this.db.prepare('SELECT id, data FROM projects').all();
+    const projects = projectRows.map((r) => JSON.parse(r.data));
 
     const { heroChanged, directorChanged, changedProjectIds } = replaceUrlsInPortfolioObjects(
       oldUrl,
@@ -392,15 +296,13 @@ class SqlitePortfolioStore implements PortfolioStore {
     }
   }
 
-  getAdminAuth(): { passwordHash: string; passwordSalt: string } | undefined {
-    const row = this.db.prepare('SELECT password_hash, password_salt FROM admin_auth WHERE id = 1').get() as
-      | { password_hash: string; password_salt: string }
-      | undefined;
+  getAdminAuth() {
+    const row = this.db.prepare('SELECT password_hash, password_salt FROM admin_auth WHERE id = 1').get();
     if (!row) return undefined;
     return { passwordHash: row.password_hash, passwordSalt: row.password_salt };
   }
 
-  setAdminAuth(passwordHash: string, passwordSalt: string, updatedAt: string, insertOnly = false): boolean {
+  setAdminAuth(passwordHash, passwordSalt, updatedAt, insertOnly = false) {
     if (insertOnly && this.getAdminAuth()) return false;
     this.db
       .prepare('INSERT OR REPLACE INTO admin_auth (id, password_hash, password_salt, updated_at) VALUES (1, ?, ?, ?)')
@@ -408,44 +310,34 @@ class SqlitePortfolioStore implements PortfolioStore {
     return true;
   }
 
-  getSession(tokenHash: string): { tokenHash: string; expiresAt: number } | undefined {
+  getSession(tokenHash) {
     const row = this.db
       .prepare('SELECT token_hash, expires_at FROM admin_sessions WHERE token_hash = ?')
-      .get(tokenHash) as { token_hash: string; expires_at: number } | undefined;
+      .get(tokenHash);
     if (!row) return undefined;
     return { tokenHash: row.token_hash, expiresAt: row.expires_at };
   }
 
-  createSession(tokenHash: string, expiresAt: number, createdAt: number): void {
+  createSession(tokenHash, expiresAt, createdAt) {
     this.db
       .prepare('INSERT INTO admin_sessions (token_hash, expires_at, created_at) VALUES (?, ?, ?)')
       .run(tokenHash, expiresAt, createdAt);
   }
 
-  deleteSession(tokenHash: string): void {
+  deleteSession(tokenHash) {
     this.db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(tokenHash);
   }
 
-  pruneExpiredSessions(nowMs: number): void {
+  pruneExpiredSessions(nowMs) {
     this.db.prepare('DELETE FROM admin_sessions WHERE expires_at < ?').run(nowMs);
   }
 
-  listMediaAssets(): MediaAsset[] {
+  listMediaAssets() {
     const rows = this.db
       .prepare(
         'SELECT id, filename, original_name, url, mime_type, media_type, size_bytes, compressed, created_at FROM media_assets ORDER BY created_at DESC'
       )
-      .all() as Array<{
-      id: string;
-      filename: string;
-      original_name: string;
-      url: string;
-      mime_type: string;
-      media_type: 'image' | 'video';
-      size_bytes: number;
-      compressed: number;
-      created_at: string;
-    }>;
+      .all();
 
     return rows.map((r) => ({
       id: r.id,
@@ -461,24 +353,12 @@ class SqlitePortfolioStore implements PortfolioStore {
     }));
   }
 
-  getMediaAsset(id: string): StoredMediaAssetRow | undefined {
+  getMediaAsset(id) {
     const row = this.db
       .prepare(
         'SELECT id, filename, original_name, url, mime_type, media_type, size_bytes, compressed, created_at FROM media_assets WHERE id = ?'
       )
-      .get(id) as
-      | {
-          id: string;
-          filename: string;
-          original_name: string;
-          url: string;
-          mime_type: string;
-          media_type: 'image' | 'video';
-          size_bytes: number;
-          compressed: number;
-          created_at: string;
-        }
-      | undefined;
+      .get(id);
     if (!row) return undefined;
     return {
       id: row.id,
@@ -493,7 +373,7 @@ class SqlitePortfolioStore implements PortfolioStore {
     };
   }
 
-  insertMediaAsset(asset: StoredMediaAssetRow): void {
+  insertMediaAsset(asset) {
     this.db
       .prepare(
         `INSERT INTO media_assets (id, filename, original_name, url, mime_type, media_type, size_bytes, compressed, created_at)
@@ -512,19 +392,7 @@ class SqlitePortfolioStore implements PortfolioStore {
       );
   }
 
-  updateMediaAsset(
-    id: string,
-    updates: {
-      filename: string;
-      originalName?: string;
-      url: string;
-      mimeType: string;
-      mediaType?: 'image' | 'video';
-      sizeBytes: number;
-      compressed: boolean;
-      createdAt: string;
-    }
-  ): void {
+  updateMediaAsset(id, updates) {
     const current = this.getMediaAsset(id);
     if (!current) return;
     this.db
@@ -546,37 +414,19 @@ class SqlitePortfolioStore implements PortfolioStore {
       );
   }
 
-  deleteMediaAsset(id: string): void {
+  deleteMediaAsset(id) {
     this.db.prepare('DELETE FROM media_assets WHERE id = ?').run(id);
   }
 }
 
-interface JsonStoreShape {
-  siteConfig: {
-    director: DirectorInfo;
-    hero: HeroConfig;
-    homeSections: HomeSectionsConfig;
-    footer: FooterConfig;
-    siteSettings: SiteSettings;
-    navItems: NavMenuItem[];
-  };
-  projects: Project[];
-  mediaAssets: StoredMediaAssetRow[];
-  adminAuth: { passwordHash: string; passwordSalt: string; updatedAt: string } | null;
-  adminSessions: Record<string, { tokenHash: string; expiresAt: number; createdAt: number }>;
-}
-
-class JsonFilePortfolioStore implements PortfolioStore {
-  readonly backend = 'json' as const;
-  private filePath: string;
-  private state: JsonStoreShape;
-
-  constructor(filePath: string) {
+class JsonFilePortfolioStore {
+  constructor(filePath) {
+    this.backend = 'json';
     this.filePath = filePath;
     this.state = this.loadOrSeed();
   }
 
-  private createInitialState(): JsonStoreShape {
+  createInitialState() {
     return {
       siteConfig: {
         director: structuredClone(DEFAULT_SEED.director),
@@ -598,10 +448,10 @@ class JsonFilePortfolioStore implements PortfolioStore {
     };
   }
 
-  private loadOrSeed(): JsonStoreShape {
+  loadOrSeed() {
     try {
       if (fs.existsSync(this.filePath)) {
-        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as JsonStoreShape;
+        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf-8'));
         if (parsed && parsed.siteConfig && Array.isArray(parsed.projects)) {
           return parsed;
         }
@@ -614,16 +464,16 @@ class JsonFilePortfolioStore implements PortfolioStore {
     return fresh;
   }
 
-  private persist(nextState: JsonStoreShape = this.state): void {
+  persist(nextState = this.state) {
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       fs.writeFileSync(this.filePath, JSON.stringify(nextState), 'utf-8');
     } catch {
-      // Keep working in memory even if disk write fails
+      // Keep operating in memory if filesystem write fails
     }
   }
 
-  getPortfolioData(includePrivate: boolean): PortfolioData {
+  getPortfolioData(includePrivate) {
     let navItems = this.state.siteConfig.navItems.slice().sort((a, b) => a.order - b.order);
     if (!includePrivate) {
       navItems = navItems.filter((item) => item.visible !== false);
@@ -647,20 +497,19 @@ class JsonFilePortfolioStore implements PortfolioStore {
     };
   }
 
-  upsertSiteConfig(entries: Array<{ key: string; value: unknown }>, _updatedAt: string): void {
-    void _updatedAt;
+  upsertSiteConfig(entries) {
     for (const entry of entries) {
-      if (entry.key === 'director') this.state.siteConfig.director = entry.value as DirectorInfo;
-      if (entry.key === 'hero') this.state.siteConfig.hero = entry.value as HeroConfig;
-      if (entry.key === 'homeSections') this.state.siteConfig.homeSections = entry.value as HomeSectionsConfig;
-      if (entry.key === 'footer') this.state.siteConfig.footer = entry.value as FooterConfig;
-      if (entry.key === 'siteSettings') this.state.siteConfig.siteSettings = entry.value as SiteSettings;
-      if (entry.key === 'navItems') this.state.siteConfig.navItems = entry.value as NavMenuItem[];
+      if (entry.key === 'director') this.state.siteConfig.director = entry.value;
+      if (entry.key === 'hero') this.state.siteConfig.hero = entry.value;
+      if (entry.key === 'homeSections') this.state.siteConfig.homeSections = entry.value;
+      if (entry.key === 'footer') this.state.siteConfig.footer = entry.value;
+      if (entry.key === 'siteSettings') this.state.siteConfig.siteSettings = entry.value;
+      if (entry.key === 'navItems') this.state.siteConfig.navItems = entry.value;
     }
     this.persist();
   }
 
-  getNextProjectSortOrder(): number {
+  getNextProjectSortOrder() {
     let maxOrder = -1;
     for (const proj of this.state.projects) {
       if (typeof proj.sortOrder === 'number' && proj.sortOrder > maxOrder) {
@@ -670,20 +519,18 @@ class JsonFilePortfolioStore implements PortfolioStore {
     return maxOrder + 1;
   }
 
-  createProject(project: Project, _updatedAt: string): void {
-    void _updatedAt;
+  createProject(project) {
     this.state.projects.push(structuredClone(project));
     this.persist();
   }
 
-  getProjectMeta(id: string): { id: string; sortOrder: number } | undefined {
+  getProjectMeta(id) {
     const found = this.state.projects.find((p) => p.id === id);
     if (!found) return undefined;
     return { id: found.id, sortOrder: typeof found.sortOrder === 'number' ? found.sortOrder : 0 };
   }
 
-  updateProject(project: Project, _updatedAt: string): void {
-    void _updatedAt;
+  updateProject(project) {
     const idx = this.state.projects.findIndex((p) => p.id === project.id);
     if (idx !== -1) {
       this.state.projects[idx] = structuredClone(project);
@@ -691,7 +538,7 @@ class JsonFilePortfolioStore implements PortfolioStore {
     }
   }
 
-  deleteProject(id: string): boolean {
+  deleteProject(id) {
     const prevLen = this.state.projects.length;
     this.state.projects = this.state.projects.filter((p) => p.id !== id);
     if (this.state.projects.length !== prevLen) {
@@ -701,9 +548,8 @@ class JsonFilePortfolioStore implements PortfolioStore {
     return false;
   }
 
-  reorderProjects(orderedIds: string[], _updatedAt: string): void {
-    void _updatedAt;
-    const orderMap = new Map<string, number>();
+  reorderProjects(orderedIds) {
+    const orderMap = new Map();
     orderedIds.forEach((id, idx) => orderMap.set(id, idx));
     for (const proj of this.state.projects) {
       const nextOrder = orderMap.get(proj.id);
@@ -714,8 +560,7 @@ class JsonFilePortfolioStore implements PortfolioStore {
     this.persist();
   }
 
-  replaceUrlReferences(oldUrl: string, newUrl: string, _updatedAt: string): void {
-    void _updatedAt;
+  replaceUrlReferences(oldUrl, newUrl) {
     const { heroChanged, directorChanged, changedProjectIds } = replaceUrlsInPortfolioObjects(
       oldUrl,
       newUrl,
@@ -728,7 +573,7 @@ class JsonFilePortfolioStore implements PortfolioStore {
     }
   }
 
-  getAdminAuth(): { passwordHash: string; passwordSalt: string } | undefined {
+  getAdminAuth() {
     if (!this.state.adminAuth) return undefined;
     return {
       passwordHash: this.state.adminAuth.passwordHash,
@@ -736,32 +581,32 @@ class JsonFilePortfolioStore implements PortfolioStore {
     };
   }
 
-  setAdminAuth(passwordHash: string, passwordSalt: string, updatedAt: string, insertOnly = false): boolean {
+  setAdminAuth(passwordHash, passwordSalt, updatedAt, insertOnly = false) {
     if (insertOnly && this.state.adminAuth) return false;
     this.state.adminAuth = { passwordHash, passwordSalt, updatedAt };
     this.persist();
     return true;
   }
 
-  getSession(tokenHash: string): { tokenHash: string; expiresAt: number } | undefined {
+  getSession(tokenHash) {
     const sess = this.state.adminSessions[tokenHash];
     if (!sess) return undefined;
     return { tokenHash: sess.tokenHash, expiresAt: sess.expiresAt };
   }
 
-  createSession(tokenHash: string, expiresAt: number, createdAt: number): void {
+  createSession(tokenHash, expiresAt, createdAt) {
     this.state.adminSessions[tokenHash] = { tokenHash, expiresAt, createdAt };
     this.persist();
   }
 
-  deleteSession(tokenHash: string): void {
+  deleteSession(tokenHash) {
     if (this.state.adminSessions[tokenHash]) {
       delete this.state.adminSessions[tokenHash];
       this.persist();
     }
   }
 
-  pruneExpiredSessions(nowMs: number): void {
+  pruneExpiredSessions(nowMs) {
     let changed = false;
     for (const [key, sess] of Object.entries(this.state.adminSessions)) {
       if (sess.expiresAt < nowMs) {
@@ -772,36 +617,24 @@ class JsonFilePortfolioStore implements PortfolioStore {
     if (changed) this.persist();
   }
 
-  listMediaAssets(): MediaAsset[] {
+  listMediaAssets() {
     return this.state.mediaAssets
       .slice()
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map((r) => ({ ...r, source: 'upload' as const }));
+      .map((r) => ({ ...r, source: 'upload' }));
   }
 
-  getMediaAsset(id: string): StoredMediaAssetRow | undefined {
+  getMediaAsset(id) {
     const found = this.state.mediaAssets.find((a) => a.id === id);
     return found ? { ...found } : undefined;
   }
 
-  insertMediaAsset(asset: StoredMediaAssetRow): void {
+  insertMediaAsset(asset) {
     this.state.mediaAssets.push({ ...asset });
     this.persist();
   }
 
-  updateMediaAsset(
-    id: string,
-    updates: {
-      filename: string;
-      originalName?: string;
-      url: string;
-      mimeType: string;
-      mediaType?: 'image' | 'video';
-      sizeBytes: number;
-      compressed: boolean;
-      createdAt: string;
-    }
-  ): void {
+  updateMediaAsset(id, updates) {
     const idx = this.state.mediaAssets.findIndex((a) => a.id === id);
     if (idx !== -1) {
       this.state.mediaAssets[idx] = {
@@ -819,7 +652,7 @@ class JsonFilePortfolioStore implements PortfolioStore {
     }
   }
 
-  deleteMediaAsset(id: string): void {
+  deleteMediaAsset(id) {
     const prevLen = this.state.mediaAssets.length;
     this.state.mediaAssets = this.state.mediaAssets.filter((a) => a.id !== id);
     if (this.state.mediaAssets.length !== prevLen) {
@@ -828,7 +661,7 @@ class JsonFilePortfolioStore implements PortfolioStore {
   }
 }
 
-export function createPortfolioStore(dataDir: string): PortfolioStore {
+export function createPortfolioStore(dataDir) {
   try {
     fs.mkdirSync(dataDir, { recursive: true });
   } catch {
@@ -836,10 +669,12 @@ export function createPortfolioStore(dataDir: string): PortfolioStore {
   }
 
   try {
-    const nodeRequire = createRequire(import.meta.url);
-    const sqliteMod = nodeRequire('node:sqlite') as {
-      DatabaseSync: new (filename: string) => SqliteDatabaseLike;
-    };
+    const baseRef =
+      typeof import.meta !== 'undefined' && import.meta.url
+        ? import.meta.url
+        : path.join(process.cwd(), 'package.json');
+    const nodeRequire = createRequire(baseRef);
+    const sqliteMod = nodeRequire('node:sqlite');
     if (sqliteMod && typeof sqliteMod.DatabaseSync === 'function') {
       const dbPath = path.join(dataDir, 'portfolio.db');
       const db = new sqliteMod.DatabaseSync(dbPath);

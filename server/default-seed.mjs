@@ -1,6 +1,4 @@
-import type { PortfolioData } from '../types.ts';
-
-export const DEFAULT_SEED: PortfolioData = ({
+export const DEFAULT_SEED = {
   "director": {
     "name": "남궁건",
     "nameEn": "NamGung Geon",
@@ -2162,4 +2160,4 @@ export const DEFAULT_SEED: PortfolioData = ({
       "isFeaturedOnHome": false
     }
   ]
-} as unknown) as PortfolioData;
+};
