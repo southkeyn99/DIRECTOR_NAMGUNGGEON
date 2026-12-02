@@ -1,13 +1,11 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
-import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
 import type {
   PortfolioData,
   Project,
@@ -15,11 +13,10 @@ import type {
   HeroConfig,
   HomeSectionsConfig,
   FooterConfig,
-  SiteSettings,
-  NavMenuItem,
   MediaAsset,
   UploadLimits
 } from './types.ts';
+import { createPortfolioStore } from './server/storage.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -30,24 +27,18 @@ const IS_PRODUCTION =
   process.env.NODE_ENV === 'production' ||
   (process.env.npm_lifecycle_event === 'start' && fs.existsSync(path.resolve('dist', 'index.html')));
 
-const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const BASE_WRITABLE_DIR = IS_VERCEL ? '/tmp' : process.cwd();
 const DATA_DIR = path.join(BASE_WRITABLE_DIR, 'data');
 const UPLOADS_DIR = path.join(BASE_WRITABLE_DIR, 'uploads');
 const TMP_UPLOADS_DIR = path.join(UPLOADS_DIR, '.tmp');
-const DB_PATH = path.join(DATA_DIR, 'portfolio.db');
 
-const SEED_CANDIDATES = [
-  path.resolve('server', 'default-seed.json'),
-  path.join(process.cwd(), 'server', 'default-seed.json'),
-  path.resolve(CURRENT_DIR, 'server', 'default-seed.json'),
-  path.resolve(CURRENT_DIR, '..', 'server', 'default-seed.json')
-];
-const SEED_PATH = SEED_CANDIDATES.find((candidate) => fs.existsSync(candidate)) || SEED_CANDIDATES[0];
-
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+} catch {
+  // Ignore directory creation errors if running in restricted filesystem
+}
 
 const SESSION_COOKIE_NAME = 'geon_admin_session';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12시간
@@ -76,111 +67,16 @@ const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif
 const ALLOWED_VIDEO_MIMES = ['video/mp4', 'video/quicktime', 'video/x-m4v', 'video/webm'];
 
 let ffmpegAvailable = false;
-try {
-  await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 });
-  ffmpegAvailable = true;
-} catch {
-  ffmpegAvailable = false;
+if (!IS_VERCEL) {
+  execFile('ffmpeg', ['-version'], { timeout: 3000 }, (err) => {
+    ffmpegAvailable = !err;
+  });
 }
 
-// --- SQLite Database Initialization ---
-const db = new DatabaseSync(DB_PATH);
-try {
-  db.exec('PRAGMA journal_mode = WAL;');
-} catch {
-  // Fallback to default journal mode on ephemeral filesystems
-}
-db.exec(`
-  CREATE TABLE IF NOT EXISTS site_config (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS projects (
-    id TEXT PRIMARY KEY,
-    category TEXT NOT NULL,
-    sort_order INTEGER NOT NULL,
-    is_public INTEGER NOT NULL DEFAULT 1,
-    is_featured_on_home INTEGER NOT NULL DEFAULT 0,
-    data TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS media_assets (
-    id TEXT PRIMARY KEY,
-    filename TEXT NOT NULL,
-    original_name TEXT NOT NULL,
-    url TEXT NOT NULL,
-    mime_type TEXT NOT NULL,
-    media_type TEXT NOT NULL,
-    size_bytes INTEGER NOT NULL,
-    compressed INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS admin_auth (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    password_hash TEXT NOT NULL,
-    password_salt TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS admin_sessions (
-    token_hash TEXT PRIMARY KEY,
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-  );
-`);
+// --- Storage Initialization (SQLite with automatic JSON fallback) ---
+const store = createPortfolioStore(DATA_DIR);
 
-function loadSeedData(): PortfolioData {
-  const raw = fs.readFileSync(SEED_PATH, 'utf-8');
-  return JSON.parse(raw) as PortfolioData;
-}
 
-function seedDatabaseIfEmpty(): void {
-  const configCount = db.prepare('SELECT COUNT(*) AS cnt FROM site_config').get() as { cnt: number };
-  const projectCount = db.prepare('SELECT COUNT(*) AS cnt FROM projects').get() as { cnt: number };
-
-  if (configCount.cnt > 0 && projectCount.cnt > 0) {
-    return;
-  }
-
-  const seed = loadSeedData();
-  const now = new Date().toISOString();
-
-  if (configCount.cnt === 0) {
-    const insertCfg = db.prepare(
-      'INSERT OR REPLACE INTO site_config (key, value, updated_at) VALUES (?, ?, ?)'
-    );
-    insertCfg.run('director', JSON.stringify(seed.director), now);
-    insertCfg.run('hero', JSON.stringify(seed.hero), now);
-    insertCfg.run('homeSections', JSON.stringify(seed.homeSections), now);
-    insertCfg.run('footer', JSON.stringify(seed.footer), now);
-    insertCfg.run('siteSettings', JSON.stringify(seed.siteSettings), now);
-    insertCfg.run('navItems', JSON.stringify(seed.navItems), now);
-  }
-
-  if (projectCount.cnt === 0) {
-    const insertProj = db.prepare(
-      `INSERT OR REPLACE INTO projects
-       (id, category, sort_order, is_public, is_featured_on_home, data, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    );
-    seed.projects.forEach((project, idx) => {
-      const sortOrder = typeof project.sortOrder === 'number' ? project.sortOrder : idx;
-      const isPublic = project.isPublic === false ? 0 : 1;
-      const isFeatured = project.isFeaturedOnHome ? 1 : 0;
-      insertProj.run(
-        project.id,
-        project.category,
-        sortOrder,
-        isPublic,
-        isFeatured,
-        JSON.stringify({ ...project, sortOrder, isPublic: isPublic === 1, isFeaturedOnHome: isFeatured === 1 }),
-        now
-      );
-    });
-  }
-}
-
-seedDatabaseIfEmpty();
 
 // --- Security & Validation Helpers ---
 function sanitizeUrl(url: unknown): string {
@@ -222,61 +118,7 @@ function sanitizeProjectUrls(project: Project): Project {
 }
 
 function getAllPortfolioData(includePrivate: boolean): PortfolioData {
-  const rows = db.prepare('SELECT key, value FROM site_config').all() as Array<{ key: string; value: string }>;
-  const map = new Map<string, unknown>();
-  for (const row of rows) {
-    map.set(row.key, JSON.parse(row.value));
-  }
-  const seed = loadSeedData();
-
-  const director = (map.get('director') as DirectorInfo) || seed.director;
-  const hero = (map.get('hero') as HeroConfig) || seed.hero;
-  const homeSections = (map.get('homeSections') as HomeSectionsConfig) || seed.homeSections;
-  const footer = (map.get('footer') as FooterConfig) || seed.footer;
-  const siteSettings = (map.get('siteSettings') as SiteSettings) || seed.siteSettings;
-  let navItems = ((map.get('navItems') as NavMenuItem[]) || seed.navItems)
-    .slice()
-    .sort((a, b) => a.order - b.order);
-
-  if (!includePrivate) {
-    navItems = navItems.filter((item) => item.visible !== false);
-  }
-
-  const projectRows = db
-    .prepare(
-      includePrivate
-        ? 'SELECT id, category, sort_order, is_public, is_featured_on_home, data FROM projects ORDER BY sort_order ASC'
-        : 'SELECT id, category, sort_order, is_public, is_featured_on_home, data FROM projects WHERE is_public = 1 ORDER BY sort_order ASC'
-    )
-    .all() as Array<{
-    id: string;
-    category: string;
-    sort_order: number;
-    is_public: number;
-    is_featured_on_home: number;
-    data: string;
-  }>;
-
-  const projects: Project[] = projectRows.map((row) => {
-    const parsed = JSON.parse(row.data) as Project;
-    return {
-      ...parsed,
-      id: row.id,
-      sortOrder: row.sort_order,
-      isPublic: row.is_public === 1,
-      isFeaturedOnHome: row.is_featured_on_home === 1
-    };
-  });
-
-  return {
-    director,
-    hero,
-    homeSections,
-    footer,
-    siteSettings,
-    navItems,
-    projects
-  };
+  return store.getPortfolioData(includePrivate);
 }
 
 function isEnvPasswordConfigured(): boolean {
@@ -284,9 +126,9 @@ function isEnvPasswordConfigured(): boolean {
 }
 
 function getClaimedAdminAuth(): { password_hash: string; password_salt: string } | undefined {
-  return db.prepare('SELECT password_hash, password_salt FROM admin_auth WHERE id = 1').get() as
-    | { password_hash: string; password_salt: string }
-    | undefined;
+  const claimed = store.getAdminAuth();
+  if (!claimed) return undefined;
+  return { password_hash: claimed.passwordHash, password_salt: claimed.passwordSalt };
 }
 
 function verifyAdminPassword(candidate: string): boolean {
@@ -402,16 +244,14 @@ function getActiveSession(req: Request): { tokenHash: string; expiresAt: number;
   if (!rawToken) return null;
 
   const tokenHash = hashToken(rawToken);
-  const row = db
-    .prepare('SELECT token_hash, expires_at FROM admin_sessions WHERE token_hash = ?')
-    .get(tokenHash) as { token_hash: string; expires_at: number } | undefined;
+  const row = store.getSession(tokenHash);
 
   if (!row) return null;
-  if (row.expires_at < Date.now()) {
-    db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(tokenHash);
+  if (row.expiresAt < Date.now()) {
+    store.deleteSession(tokenHash);
     return null;
   }
-  return { tokenHash: row.token_hash, expiresAt: row.expires_at, viaBearer: Boolean(bearerToken) };
+  return { tokenHash: row.tokenHash, expiresAt: row.expiresAt, viaBearer: Boolean(bearerToken) };
 }
 
 function verifyCsrfHeaders(req: Request): boolean {
@@ -572,66 +412,7 @@ function sanitizeOriginalFilename(name: string): string {
 
 function replaceUrlReferencesInDb(oldUrl: string, newUrl: string): void {
   if (!oldUrl || !newUrl || oldUrl === newUrl) return;
-  const now = new Date().toISOString();
-
-  // Update hero & director
-  const heroRow = db.prepare('SELECT value FROM site_config WHERE key = ?').get('hero') as { value: string } | undefined;
-  if (heroRow) {
-    const hero = JSON.parse(heroRow.value) as HeroConfig;
-    let changed = false;
-    if (hero.backgroundImageUrl === oldUrl) {
-      hero.backgroundImageUrl = newUrl;
-      changed = true;
-    }
-    if (hero.backgroundFallbackUrl === oldUrl) {
-      hero.backgroundFallbackUrl = newUrl;
-      changed = true;
-    }
-    if (changed) {
-      db.prepare('UPDATE site_config SET value = ?, updated_at = ? WHERE key = ?').run(JSON.stringify(hero), now, 'hero');
-    }
-  }
-
-  const directorRow = db.prepare('SELECT value FROM site_config WHERE key = ?').get('director') as { value: string } | undefined;
-  if (directorRow) {
-    const director = JSON.parse(directorRow.value) as DirectorInfo;
-    if (director.profileImageUrl === oldUrl) {
-      director.profileImageUrl = newUrl;
-      db.prepare('UPDATE site_config SET value = ?, updated_at = ? WHERE key = ?').run(JSON.stringify(director), now, 'director');
-    }
-  }
-
-  const projectRows = db.prepare('SELECT id, data FROM projects').all() as Array<{ id: string; data: string }>;
-  const updateProj = db.prepare('UPDATE projects SET data = ?, updated_at = ? WHERE id = ?');
-  for (const row of projectRows) {
-    const proj = JSON.parse(row.data) as Project;
-    let changed = false;
-    if (proj.posterUrl === oldUrl) {
-      proj.posterUrl = newUrl;
-      changed = true;
-    }
-    if (proj.videoUrl === oldUrl) {
-      proj.videoUrl = newUrl;
-      changed = true;
-    }
-    if (proj.videoPosterUrl === oldUrl) {
-      proj.videoPosterUrl = newUrl;
-      changed = true;
-    }
-    if (Array.isArray(proj.stillPhotos)) {
-      const nextStills = proj.stillPhotos.map((u) => {
-        if (u === oldUrl) {
-          changed = true;
-          return newUrl;
-        }
-        return u;
-      });
-      proj.stillPhotos = nextStills;
-    }
-    if (changed) {
-      updateProj.run(JSON.stringify(proj), now, row.id);
-    }
-  }
+  store.replaceUrlReferences(oldUrl, newUrl, new Date().toISOString());
 }
 
 async function compressVideoWithFfmpeg(inputPath: string, outputPath: string): Promise<void> {
@@ -849,20 +630,12 @@ app.post('/api/auth/setup', (req, res) => {
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
   const now = new Date().toISOString();
 
-  db.prepare('INSERT INTO admin_auth (id, password_hash, password_salt, updated_at) VALUES (1, ?, ?, ?)').run(
-    hash,
-    salt,
-    now
-  );
+  store.setAdminAuth(hash, salt, now, true);
 
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(rawToken);
   const expiresAt = Date.now() + SESSION_TTL_MS;
-  db.prepare('INSERT INTO admin_sessions (token_hash, expires_at, created_at) VALUES (?, ?, ?)').run(
-    tokenHash,
-    expiresAt,
-    Date.now()
-  );
+  store.createSession(tokenHash, expiresAt, Date.now());
 
   clearFailedAttempts(ip);
   const signedToken = signSessionToken(rawToken);
@@ -907,17 +680,12 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   clearFailedAttempts(ip);
-  // Clean up expired sessions
-  db.prepare('DELETE FROM admin_sessions WHERE expires_at < ?').run(Date.now());
+  store.pruneExpiredSessions(Date.now());
 
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(rawToken);
   const expiresAt = Date.now() + SESSION_TTL_MS;
-  db.prepare('INSERT INTO admin_sessions (token_hash, expires_at, created_at) VALUES (?, ?, ?)').run(
-    tokenHash,
-    expiresAt,
-    Date.now()
-  );
+  store.createSession(tokenHash, expiresAt, Date.now());
 
   const signedToken = signSessionToken(rawToken);
   setSessionCookie(req, res, signedToken);
@@ -931,7 +699,7 @@ app.post('/api/auth/logout', (req, res) => {
   }
   const session = getActiveSession(req);
   if (session) {
-    db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(session.tokenHash);
+    store.deleteSession(session.tokenHash);
   }
   clearSessionCookie(req, res);
   res.json({ authenticated: false });
@@ -961,11 +729,7 @@ app.post('/api/admin/change-password', requireAdmin, (req, res) => {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(newPassword, salt, 64).toString('hex');
   const now = new Date().toISOString();
-  db.prepare('INSERT OR REPLACE INTO admin_auth (id, password_hash, password_salt, updated_at) VALUES (1, ?, ?, ?)').run(
-    hash,
-    salt,
-    now
-  );
+  store.setAdminAuth(hash, salt, now, false);
 
   res.json({ ok: true, message: '관리자 비밀번호가 변경되었습니다.' });
 });
@@ -985,7 +749,7 @@ app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
   try {
     const body = req.body as Partial<PortfolioData>;
     const now = new Date().toISOString();
-    const upsert = db.prepare('INSERT OR REPLACE INTO site_config (key, value, updated_at) VALUES (?, ?, ?)');
+    const configEntries: Array<{ key: string; value: unknown }> = [];
 
     if (body.director) {
       const sanitizedDirector: DirectorInfo = {
@@ -995,7 +759,7 @@ app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
         adPortfolio: sanitizeUrl(body.director.adPortfolio),
         profileImageUrl: sanitizeUrl(body.director.profileImageUrl)
       };
-      upsert.run('director', JSON.stringify(sanitizedDirector), now);
+      configEntries.push({ key: 'director', value: sanitizedDirector });
     }
 
     if (body.hero) {
@@ -1006,7 +770,7 @@ app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
         primaryButtonLink: sanitizeUrl(body.hero.primaryButtonLink) || '/directing',
         secondaryButtonLink: sanitizeUrl(body.hero.secondaryButtonLink) || '/commercial'
       };
-      upsert.run('hero', JSON.stringify(sanitizedHero), now);
+      configEntries.push({ key: 'hero', value: sanitizedHero });
     }
 
     if (body.homeSections) {
@@ -1014,7 +778,7 @@ app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
         ...body.homeSections,
         selectedWorksButtonLink: sanitizeUrl(body.homeSections.selectedWorksButtonLink) || '/directing'
       };
-      upsert.run('homeSections', JSON.stringify(sanitizedHome), now);
+      configEntries.push({ key: 'homeSections', value: sanitizedHome });
     }
 
     if (body.footer) {
@@ -1022,11 +786,11 @@ app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
         ...body.footer,
         archiveLinkPath: sanitizeUrl(body.footer.archiveLinkPath) || '/directing'
       };
-      upsert.run('footer', JSON.stringify(sanitizedFooter), now);
+      configEntries.push({ key: 'footer', value: sanitizedFooter });
     }
 
     if (body.siteSettings) {
-      upsert.run('siteSettings', JSON.stringify(body.siteSettings), now);
+      configEntries.push({ key: 'siteSettings', value: body.siteSettings });
     }
 
     if (Array.isArray(body.navItems)) {
@@ -1036,7 +800,11 @@ app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
         order: typeof item.order === 'number' ? item.order : idx,
         visible: item.visible !== false
       }));
-      upsert.run('navItems', JSON.stringify(sanitizedNav), now);
+      configEntries.push({ key: 'navItems', value: sanitizedNav });
+    }
+
+    if (configEntries.length > 0) {
+      store.upsertSiteConfig(configEntries, now);
     }
 
     const updated = getAllPortfolioData(true);
@@ -1055,10 +823,8 @@ app.post('/api/admin/projects', requireAdmin, (req, res) => {
       return;
     }
 
-    const maxOrderRow = db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS maxOrder FROM projects').get() as {
-      maxOrder: number;
-    };
-    const sortOrder = typeof incoming.sortOrder === 'number' ? incoming.sortOrder : maxOrderRow.maxOrder + 1;
+    const sortOrder =
+      typeof incoming.sortOrder === 'number' ? incoming.sortOrder : store.getNextProjectSortOrder();
     const id = incoming.id && typeof incoming.id === 'string' && /^[a-zA-Z0-9_-]{2,40}$/.test(incoming.id)
       ? incoming.id
       : `proj_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1092,19 +858,7 @@ app.post('/api/admin/projects', requireAdmin, (req, res) => {
       isFeaturedOnHome
     });
 
-    const now = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO projects (id, category, sort_order, is_public, is_featured_on_home, data, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      project.id,
-      project.category,
-      sortOrder,
-      isPublic ? 1 : 0,
-      isFeaturedOnHome ? 1 : 0,
-      JSON.stringify(project),
-      now
-    );
+    store.createProject(project, new Date().toISOString());
 
     res.status(201).json({ project, portfolio: getAllPortfolioData(true) });
   } catch (err) {
@@ -1116,9 +870,7 @@ app.post('/api/admin/projects', requireAdmin, (req, res) => {
 app.put('/api/admin/projects/:id', requireAdmin, (req, res) => {
   try {
     const id = String(req.params.id || '');
-    const existing = db.prepare('SELECT id, sort_order FROM projects WHERE id = ?').get(id) as
-      | { id: string; sort_order: number }
-      | undefined;
+    const existing = store.getProjectMeta(id);
 
     if (!existing) {
       res.status(404).json({ error: 'NOT_FOUND', message: '수정할 작품을 찾을 수 없습니다.' });
@@ -1131,32 +883,26 @@ app.put('/api/admin/projects/:id', requireAdmin, (req, res) => {
       return;
     }
 
-    const sortOrder = typeof incoming.sortOrder === 'number' ? incoming.sortOrder : existing.sort_order;
+    const sortOrder = typeof incoming.sortOrder === 'number' ? incoming.sortOrder : existing.sortOrder;
     const isPublic = incoming.isPublic !== false;
     const isFeaturedOnHome = Boolean(incoming.isFeaturedOnHome);
 
     const project: Project = sanitizeProjectUrls({
       ...(incoming as Project),
       id,
+      category: incoming.category,
+      title: String(incoming.title).trim(),
+      titleEn: incoming.titleEn ? String(incoming.titleEn).trim() : undefined,
+      year: String(incoming.year || new Date().getFullYear()).trim(),
+      role: String(incoming.role || 'Director').trim(),
+      isAI: Boolean(incoming.isAI),
+      isFeature: Boolean(incoming.isFeature),
       isPublic,
       sortOrder,
       isFeaturedOnHome
     });
 
-    const now = new Date().toISOString();
-    db.prepare(
-      `UPDATE projects
-       SET category = ?, sort_order = ?, is_public = ?, is_featured_on_home = ?, data = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      project.category,
-      sortOrder,
-      isPublic ? 1 : 0,
-      isFeaturedOnHome ? 1 : 0,
-      JSON.stringify(project),
-      now,
-      id
-    );
+    store.updateProject(project, new Date().toISOString());
 
     res.json({ project, portfolio: getAllPortfolioData(true) });
   } catch (err) {
@@ -1168,8 +914,8 @@ app.put('/api/admin/projects/:id', requireAdmin, (req, res) => {
 app.delete('/api/admin/projects/:id', requireAdmin, (req, res) => {
   try {
     const id = String(req.params.id || '');
-    const result = db.prepare('DELETE FROM projects WHERE id = ?').run(id);
-    if (result.changes === 0) {
+    const deleted = store.deleteProject(id);
+    if (!deleted) {
       res.status(404).json({ error: 'NOT_FOUND', message: '삭제할 작품을 찾을 수 없습니다.' });
       return;
     }
@@ -1187,13 +933,8 @@ app.put('/api/admin/projects-reorder', requireAdmin, (req, res) => {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: '정렬 순서 목록이 올바르지 않습니다.' });
       return;
     }
-    const now = new Date().toISOString();
-    const stmt = db.prepare('UPDATE projects SET sort_order = ?, updated_at = ? WHERE id = ?');
-    orderedIds.forEach((id: unknown, idx: number) => {
-      if (typeof id === 'string') {
-        stmt.run(idx, now, id);
-      }
-    });
+    const cleanIds = orderedIds.filter((id): id is string => typeof id === 'string');
+    store.reorderProjects(cleanIds, new Date().toISOString());
     res.json({ ok: true, portfolio: getAllPortfolioData(true) });
   } catch (err) {
     console.error('Failed to reorder projects:', err);
@@ -1232,35 +973,7 @@ app.get('/api/admin/media/limits', requireAdmin, (_req, res) => {
 
 app.get('/api/admin/media', requireAdmin, (_req, res) => {
   try {
-    const rows = db
-      .prepare(
-        'SELECT id, filename, original_name, url, mime_type, media_type, size_bytes, compressed, created_at FROM media_assets ORDER BY created_at DESC'
-      )
-      .all() as Array<{
-      id: string;
-      filename: string;
-      original_name: string;
-      url: string;
-      mime_type: string;
-      media_type: 'image' | 'video';
-      size_bytes: number;
-      compressed: number;
-      created_at: string;
-    }>;
-
-    const uploaded: MediaAsset[] = rows.map((r) => ({
-      id: r.id,
-      filename: r.filename,
-      originalName: r.original_name,
-      url: r.url,
-      mimeType: r.mime_type,
-      mediaType: r.media_type,
-      sizeBytes: r.size_bytes,
-      compressed: r.compressed === 1,
-      createdAt: r.created_at,
-      source: 'upload'
-    }));
-
+    const uploaded = store.listMediaAssets();
     const builtin = listBuiltinMediaAssets();
     res.json({ assets: [...uploaded, ...builtin] });
   } catch (err) {
@@ -1440,20 +1153,17 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
     if (sess.replaceId) {
       if (sess.replaceId.startsWith('builtin:')) {
         const oldUrl = sess.replaceId.slice('builtin:'.length);
-        db.prepare(
-          `INSERT INTO media_assets (id, filename, original_name, url, mime_type, media_type, size_bytes, compressed, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          finalId,
-          finalFilename,
-          sess.originalName,
-          newUrl,
-          finalMime,
-          sess.mediaType,
-          finalStat.size,
-          compressed ? 1 : 0,
-          now
-        );
+        store.insertMediaAsset({
+          id: finalId,
+          filename: finalFilename,
+          originalName: sess.originalName,
+          url: newUrl,
+          mimeType: finalMime,
+          mediaType: sess.mediaType,
+          sizeBytes: finalStat.size,
+          compressed,
+          createdAt: now
+        });
         replaceUrlReferencesInDb(oldUrl, newUrl);
         res.status(201).json({
           asset: {
@@ -1474,30 +1184,23 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
         return;
       }
 
-      const oldAsset = db
-        .prepare('SELECT id, filename, url FROM media_assets WHERE id = ?')
-        .get(sess.replaceId) as { id: string; filename: string; url: string } | undefined;
+      const oldAsset = store.getMediaAsset(sess.replaceId);
 
       if (oldAsset) {
         const oldPath = path.resolve(UPLOADS_DIR, path.basename(oldAsset.filename));
         if (oldPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(oldPath)) {
           fs.unlinkSync(oldPath);
         }
-        db.prepare(
-          `UPDATE media_assets
-           SET filename = ?, original_name = ?, url = ?, mime_type = ?, media_type = ?, size_bytes = ?, compressed = ?, created_at = ?
-           WHERE id = ?`
-        ).run(
-          finalFilename,
-          sess.originalName,
-          newUrl,
-          finalMime,
-          sess.mediaType,
-          finalStat.size,
-          compressed ? 1 : 0,
-          now,
-          oldAsset.id
-        );
+        store.updateMediaAsset(oldAsset.id, {
+          filename: finalFilename,
+          originalName: sess.originalName,
+          url: newUrl,
+          mimeType: finalMime,
+          mediaType: sess.mediaType,
+          sizeBytes: finalStat.size,
+          compressed,
+          createdAt: now
+        });
         replaceUrlReferencesInDb(oldAsset.url, newUrl);
         res.json({
           asset: {
@@ -1519,20 +1222,17 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
       }
     }
 
-    db.prepare(
-      `INSERT INTO media_assets (id, filename, original_name, url, mime_type, media_type, size_bytes, compressed, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      finalId,
-      finalFilename,
-      sess.originalName,
-      newUrl,
-      finalMime,
-      sess.mediaType,
-      finalStat.size,
-      compressed ? 1 : 0,
-      now
-    );
+    store.insertMediaAsset({
+      id: finalId,
+      filename: finalFilename,
+      originalName: sess.originalName,
+      url: newUrl,
+      mimeType: finalMime,
+      mediaType: sess.mediaType,
+      sizeBytes: finalStat.size,
+      compressed,
+      createdAt: now
+    });
 
     res.status(201).json({
       asset: {
@@ -1608,10 +1308,17 @@ app.post('/api/admin/media/upload', requireAdmin, singleUploadMulter.single('fil
     const safeName = sanitizeOriginalFilename(req.file.originalname);
     const now = new Date().toISOString();
 
-    db.prepare(
-      `INSERT INTO media_assets (id, filename, original_name, url, mime_type, media_type, size_bytes, compressed, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
-    ).run(id, filename, safeName, url, req.file.mimetype, check.mediaType, req.file.size, now);
+    store.insertMediaAsset({
+      id,
+      filename,
+      originalName: safeName,
+      url,
+      mimeType: req.file.mimetype,
+      mediaType: check.mediaType,
+      sizeBytes: req.file.size,
+      compressed: false,
+      createdAt: now
+    });
 
     res.status(201).json({
       asset: {
@@ -1640,13 +1347,9 @@ app.post('/api/admin/media/:id/compress', requireAdmin, async (req, res) => {
     return;
   }
   const id = String(req.params.id || '');
-  const asset = db
-    .prepare('SELECT id, filename, original_name, url, media_type FROM media_assets WHERE id = ?')
-    .get(id) as
-    | { id: string; filename: string; original_name: string; url: string; media_type: string }
-    | undefined;
+  const asset = store.getMediaAsset(id);
 
-  if (!asset || asset.media_type !== 'video') {
+  if (!asset || asset.mediaType !== 'video') {
     res.status(404).json({ error: 'NOT_FOUND', message: '압축할 업로드 영상 파일을 찾을 수 없습니다.' });
     return;
   }
@@ -1671,9 +1374,14 @@ app.post('/api/admin/media/:id/compress', requireAdmin, async (req, res) => {
     const now = new Date().toISOString();
 
     fs.unlinkSync(inputPath);
-    db.prepare(
-      'UPDATE media_assets SET filename = ?, url = ?, mime_type = ?, size_bytes = ?, compressed = 1, created_at = ? WHERE id = ?'
-    ).run(newFilename, newUrl, 'video/mp4', stat.size, now, asset.id);
+    store.updateMediaAsset(asset.id, {
+      filename: newFilename,
+      url: newUrl,
+      mimeType: 'video/mp4',
+      sizeBytes: stat.size,
+      compressed: true,
+      createdAt: now
+    });
 
     replaceUrlReferencesInDb(asset.url, newUrl);
     res.json({
@@ -1700,9 +1408,7 @@ app.delete('/api/admin/media/:id', requireAdmin, (req, res) => {
       return;
     }
 
-    const row = db.prepare('SELECT id, filename FROM media_assets WHERE id = ?').get(id) as
-      | { id: string; filename: string }
-      | undefined;
+    const row = store.getMediaAsset(id);
 
     if (!row) {
       res.status(404).json({ error: 'NOT_FOUND', message: '삭제할 미디어를 찾을 수 없습니다.' });
@@ -1714,7 +1420,7 @@ app.delete('/api/admin/media/:id', requireAdmin, (req, res) => {
       fs.unlinkSync(filePath);
     }
 
-    db.prepare('DELETE FROM media_assets WHERE id = ?').run(id);
+    store.deleteMediaAsset(id);
     res.json({ ok: true });
   } catch (err) {
     console.error('Failed to delete media:', err);
@@ -1740,7 +1446,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 // --- Frontend Dev Middleware or Static Production Build ---
-if (!IS_VERCEL) {
+async function startLocalServer(): Promise<void> {
   if (!IS_PRODUCTION) {
     const vitePkg = 'vite';
     const { createServer: createViteServer } = await import(vitePkg);
@@ -1758,8 +1464,14 @@ if (!IS_VERCEL) {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT} (${IS_PRODUCTION ? 'production' : 'development'})`);
+    console.log(
+      `Server listening on http://0.0.0.0:${PORT} (${IS_PRODUCTION ? 'production' : 'development'}, store=${store.backend})`
+    );
   });
+}
+
+if (!IS_VERCEL) {
+  void startLocalServer();
 }
 
 export default app;
