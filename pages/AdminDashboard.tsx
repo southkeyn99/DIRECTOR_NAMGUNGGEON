@@ -243,12 +243,13 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onPortfolioUpdated }) =
     setAuthSubmitting(true);
     try {
       const res = await setupAdminPassword(passwordInput);
-      setAuthStatus({
+      setAuthStatus((prev) => ({
+        ...prev,
         authenticated: res.authenticated,
         setupRequired: false,
         envConfigured: false,
         expiresAt: res.expiresAt
-      });
+      }));
       setPasswordInput('');
       setConfirmPasswordInput('');
       await loadAdminData();
@@ -795,6 +796,23 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ onPortfolioUpdated }) =
 
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {authStatus.isVercel && authStatus.storagePersistent === false && (
+          <div className="p-4 rounded-xl border border-amber-500/50 bg-amber-950/40 text-amber-100 text-xs sm:text-sm leading-relaxed space-y-1.5">
+            <div className="flex items-center gap-2 font-bold text-amber-300">
+              <i className="fas fa-exclamation-triangle"></i>
+              <span>임시 저장소(/tmp) 모드로 동작 중 — 새로고침 시 수정 반영이 번갈아 나타날 수 있습니다</span>
+            </div>
+            <p className="text-amber-100/90 text-xs">
+              현재 Vercel 환경에서 외부 공용 데이터베이스가 연결되지 않아 각 서버리스 컨테이너의 임시 저장소(<code>/tmp</code>)를 사용하고 있습니다.
+              한 컨테이너에 저장한 수정 사항이 다른 컨테이너와 공유되지 않아 새로고침마다 이전 내용과 수정 내용이 번갈아 보일 수 있습니다.
+            </p>
+            <p className="text-amber-200/90 text-xs">
+              해결 방법: Vercel 프로젝트 → <strong>Storage</strong> → <strong>Upstash Redis</strong> (또는 Vercel KV)를 생성하여 연결(<code>UPSTASH_REDIS_REST_URL</code>, <code>UPSTASH_REDIS_REST_TOKEN</code>)한 뒤 재배포해 주세요.
+              직접 업로드하는 이미지/영상도 영구 보관하려면 <strong>Vercel Blob</strong>(<code>BLOB_READ_WRITE_TOKEN</code>)을 함께 연결해 주세요.
+            </p>
+          </div>
+        )}
+
         {feedback && (
           <div
             className={`p-4 rounded-xl border flex items-center justify-between gap-4 text-sm ${

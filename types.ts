@@ -164,5 +164,8 @@ export interface UploadLimits {
   allowedVideoExtensions: string[];
   availableDiskBytes: number | null;
   ffmpegAvailable: boolean;
+  storageBackend?: string;
+  storagePersistent?: boolean;
+  isVercel?: boolean;
   storageNotice: string;
 }

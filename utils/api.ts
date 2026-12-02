@@ -11,6 +11,9 @@ export interface AuthStatus {
   envConfigured: boolean;
   expiresAt?: number;
   token?: string;
+  storageBackend?: string;
+  storagePersistent?: boolean;
+  isVercel?: boolean;
 }
 
 // 메모리에만 보관 (localStorage / sessionStorage 미사용)
@@ -66,7 +69,7 @@ function adminHeaders(isJson = true): HeadersInit {
 }
 
 export async function fetchPublicPortfolio(): Promise<PortfolioData> {
-  const res = await fetch('/api/portfolio', {
+  const res = await fetch(`/api/portfolio?_t=${Date.now()}`, {
     credentials: 'include',
     cache: 'no-store'
   });
@@ -74,7 +77,7 @@ export async function fetchPublicPortfolio(): Promise<PortfolioData> {
 }
 
 export async function fetchAuthStatus(): Promise<AuthStatus> {
-  const res = await fetch('/api/auth/status', {
+  const res = await fetch(`/api/auth/status?_t=${Date.now()}`, {
     credentials: 'include',
     cache: 'no-store',
     headers: adminHeaders(false)
@@ -137,7 +140,7 @@ export async function changeAdminPassword(
 }
 
 export async function fetchAdminPortfolio(): Promise<PortfolioData> {
-  const res = await fetch('/api/admin/portfolio', {
+  const res = await fetch(`/api/admin/portfolio?_t=${Date.now()}`, {
     credentials: 'include',
     cache: 'no-store',
     headers: adminHeaders(false)

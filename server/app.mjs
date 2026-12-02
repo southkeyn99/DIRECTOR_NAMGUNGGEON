@@ -31,7 +31,6 @@ try {
 
 const SESSION_COOKIE_NAME = 'geon_admin_session';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12시간
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 const DEFAULT_IMAGE_MB = 20;
 const DEFAULT_VIDEO_MB = 500;
@@ -62,8 +61,71 @@ if (!IS_VERCEL) {
   });
 }
 
-// --- Storage Initialization (SQLite with automatic JSON fallback) ---
-export const store = createPortfolioStore(DATA_DIR);
+// --- Storage Initialization (Redis/KV if configured, else SQLite or JSON fallback) ---
+export const store = createPortfolioStore(DATA_DIR, { isVercel: IS_VERCEL });
+
+let cachedSessionSecret = process.env.SESSION_SECRET || '';
+let pendingSecretPromise = null;
+async function getSessionSecret() {
+  if (cachedSessionSecret) return cachedSessionSecret;
+  if (!pendingSecretPromise) {
+    pendingSecretPromise = store
+      .getOrCreateSessionSecret()
+      .then((secret) => {
+        cachedSessionSecret = secret || crypto.randomBytes(32).toString('hex');
+        return cachedSessionSecret;
+      })
+      .catch(() => {
+        cachedSessionSecret = crypto.randomBytes(32).toString('hex');
+        return cachedSessionSecret;
+      })
+      .finally(() => {
+        pendingSecretPromise = null;
+      });
+  }
+  return pendingSecretPromise;
+}
+
+const VERCEL_BLOB_TOKEN = process.env.BLOB_READ_WRITE_TOKEN || '';
+
+async function uploadFileToVercelBlob(filePath, filename, mimeType) {
+  if (!VERCEL_BLOB_TOKEN) return null;
+  const pathname = `portfolio/${filename}`;
+  const buffer = fs.readFileSync(filePath);
+  const res = await fetch(`https://blob.vercel-storage.com/${encodeURIComponent(pathname)}`, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${VERCEL_BLOB_TOKEN}`,
+      'x-api-version': '7',
+      'x-content-type': mimeType || 'application/octet-stream',
+      'x-add-random-suffix': '0'
+    },
+    body: buffer
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Vercel Blob upload failed (${res.status}): ${errText}`);
+  }
+  const payload = await res.json();
+  return payload?.url || null;
+}
+
+async function deleteFileFromVercelBlob(url) {
+  if (!VERCEL_BLOB_TOKEN || !url || !url.includes('.blob.vercel-storage.com')) return;
+  try {
+    await fetch('https://blob.vercel-storage.com/delete', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${VERCEL_BLOB_TOKEN}`,
+        'x-api-version': '7',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ urls: [url] })
+    });
+  } catch (err) {
+    console.warn('Vercel Blob delete error:', err instanceof Error ? err.message : err);
+  }
+}
 
 // --- Security & Validation Helpers ---
 function sanitizeUrl(url) {
@@ -104,21 +166,21 @@ function sanitizeProjectUrls(project) {
   };
 }
 
-function getAllPortfolioData(includePrivate) {
-  return store.getPortfolioData(includePrivate);
+async function getAllPortfolioData(includePrivate) {
+  return await store.getPortfolioData(includePrivate);
 }
 
 function isEnvPasswordConfigured() {
   return Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length > 0);
 }
 
-function getClaimedAdminAuth() {
-  const claimed = store.getAdminAuth();
+async function getClaimedAdminAuth() {
+  const claimed = await store.getAdminAuth();
   if (!claimed) return undefined;
   return { password_hash: claimed.passwordHash, password_salt: claimed.passwordSalt };
 }
 
-function verifyAdminPassword(candidate) {
+async function verifyAdminPassword(candidate) {
   if (!candidate) return false;
 
   if (isEnvPasswordConfigured()) {
@@ -128,7 +190,7 @@ function verifyAdminPassword(candidate) {
     return crypto.timingSafeEqual(candidateDigest, expectedDigest);
   }
 
-  const claimed = getClaimedAdminAuth();
+  const claimed = await getClaimedAdminAuth();
   if (!claimed) return false;
   const derived = crypto.scryptSync(candidate, claimed.password_salt, 64);
   const stored = Buffer.from(claimed.password_hash, 'hex');
@@ -136,17 +198,19 @@ function verifyAdminPassword(candidate) {
   return crypto.timingSafeEqual(derived, stored);
 }
 
-function signSessionToken(rawToken) {
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(rawToken).digest('hex');
+async function signSessionToken(rawToken) {
+  const secret = await getSessionSecret();
+  const sig = crypto.createHmac('sha256', secret).update(rawToken).digest('hex');
   return `${rawToken}.${sig}`;
 }
 
-function verifySessionSignature(cookieValue) {
+async function verifySessionSignature(cookieValue) {
   const parts = cookieValue.split('.');
   if (parts.length !== 2) return null;
   const [rawToken, providedSig] = parts;
   if (!rawToken || !providedSig) return null;
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(rawToken).digest('hex');
+  const secret = await getSessionSecret();
+  const expectedSig = crypto.createHmac('sha256', secret).update(rawToken).digest('hex');
   const a = Buffer.from(providedSig, 'hex');
   const b = Buffer.from(expectedSig, 'hex');
   if (a.length !== b.length || a.length === 0) return null;
@@ -220,22 +284,22 @@ function extractBearerToken(req) {
   return null;
 }
 
-function getActiveSession(req) {
+async function getActiveSession(req) {
   const bearerToken = extractBearerToken(req);
   const cookies = parseCookies(req);
   const cookieVal = cookies[SESSION_COOKIE_NAME];
   const candidateToken = bearerToken || cookieVal;
   if (!candidateToken) return null;
 
-  const rawToken = verifySessionSignature(candidateToken);
+  const rawToken = await verifySessionSignature(candidateToken);
   if (!rawToken) return null;
 
   const tokenHash = hashToken(rawToken);
-  const row = store.getSession(tokenHash);
+  const row = await store.getSession(tokenHash);
 
   if (!row) return null;
   if (row.expiresAt < Date.now()) {
-    store.deleteSession(tokenHash);
+    await store.deleteSession(tokenHash);
     return null;
   }
   return { tokenHash: row.tokenHash, expiresAt: row.expiresAt, viaBearer: Boolean(bearerToken) };
@@ -268,31 +332,35 @@ function verifyCsrfHeaders(req) {
   return true;
 }
 
-function requireAdmin(req, res, next) {
-  const cookies = parseCookies(req);
-  const hasToken = Boolean(extractBearerToken(req) || cookies[SESSION_COOKIE_NAME]);
-  const session = getActiveSession(req);
-  if (!session) {
-    res.status(401).json({
-      error: hasToken ? 'SESSION_EXPIRED' : 'UNAUTHORIZED',
-      message: hasToken
-        ? '로그인 세션이 만료되었습니다. 다시 로그인해 주세요.'
-        : '관리자 로그인이 필요합니다.'
-    });
-    return;
-  }
-
-  if (!session.viaBearer && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
-    if (!verifyCsrfHeaders(req)) {
-      res.status(403).json({
-        error: 'FORBIDDEN',
-        message: '허용되지 않은 요청 출처입니다.'
+async function requireAdmin(req, res, next) {
+  try {
+    const cookies = parseCookies(req);
+    const hasToken = Boolean(extractBearerToken(req) || cookies[SESSION_COOKIE_NAME]);
+    const session = await getActiveSession(req);
+    if (!session) {
+      res.status(401).json({
+        error: hasToken ? 'SESSION_EXPIRED' : 'UNAUTHORIZED',
+        message: hasToken
+          ? '로그인 세션이 만료되었습니다. 다시 로그인해 주세요.'
+          : '관리자 로그인이 필요합니다.'
       });
       return;
     }
-  }
 
-  next();
+    if (!session.viaBearer && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      if (!verifyCsrfHeaders(req)) {
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: '허용되지 않은 요청 출처입니다.'
+        });
+        return;
+      }
+    }
+
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 // --- Simple Rate Limiter for Auth ---
@@ -389,9 +457,9 @@ function sanitizeOriginalFilename(name) {
   return base.slice(0, 180) || 'uploaded_file';
 }
 
-function replaceUrlReferencesInDb(oldUrl, newUrl) {
+async function replaceUrlReferencesInDb(oldUrl, newUrl) {
   if (!oldUrl || !newUrl || oldUrl === newUrl) return;
-  store.replaceUrlReferences(oldUrl, newUrl, new Date().toISOString());
+  await store.replaceUrlReferences(oldUrl, newUrl, new Date().toISOString());
 }
 
 async function compressVideoWithFfmpeg(inputPath, outputPath) {
@@ -501,6 +569,16 @@ app.use((_req, res, next) => {
   next();
 });
 
+// Prevent browser/CDN caching on all dynamic API endpoints
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+  next();
+});
+
 app.use(
   '/uploads',
   express.static(UPLOADS_DIR, {
@@ -519,13 +597,19 @@ app.get('/admin', (_req, res) => {
 
 // --- Health Check ---
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, store: store.backend, vercel: IS_VERCEL });
+  res.json({
+    ok: true,
+    store: store.backend,
+    sharedPersistent: store.isSharedPersistent,
+    vercel: IS_VERCEL,
+    blobConfigured: Boolean(VERCEL_BLOB_TOKEN)
+  });
 });
 
 // --- Public Portfolio Endpoint ---
-app.get('/api/portfolio', (_req, res) => {
+app.get('/api/portfolio', async (_req, res) => {
   try {
-    const data = getAllPortfolioData(false);
+    const data = await getAllPortfolioData(false);
     res.json(data);
   } catch (err) {
     console.error('Failed to read portfolio:', err);
@@ -534,173 +618,210 @@ app.get('/api/portfolio', (_req, res) => {
 });
 
 // --- Authentication Endpoints ---
-app.get('/api/auth/status', (req, res) => {
-  const envConfigured = isEnvPasswordConfigured();
-  const claimed = getClaimedAdminAuth();
-  const setupRequired = !envConfigured && !claimed;
-  const session = getActiveSession(req);
+app.get('/api/auth/status', async (req, res) => {
+  try {
+    const envConfigured = isEnvPasswordConfigured();
+    const claimed = await getClaimedAdminAuth();
+    const setupRequired = !envConfigured && !claimed;
+    const session = await getActiveSession(req);
 
-  res.json({
-    authenticated: Boolean(session),
-    setupRequired,
-    envConfigured,
-    expiresAt: session?.expiresAt
-  });
+    res.json({
+      authenticated: Boolean(session),
+      setupRequired,
+      envConfigured,
+      expiresAt: session?.expiresAt,
+      storageBackend: store.backend,
+      storagePersistent: store.isSharedPersistent,
+      isVercel: IS_VERCEL
+    });
+  } catch (err) {
+    console.error('Auth status error:', err);
+    res.status(500).json({ error: 'INTERNAL_ERROR', message: '인증 상태를 확인하는 중 오류가 발생했습니다.' });
+  }
 });
 
-app.post('/api/auth/setup', (req, res) => {
-  if (!verifyCsrfHeaders(req)) {
-    res.status(403).json({ error: 'FORBIDDEN', message: '허용되지 않은 요청 출처입니다.' });
-    return;
+app.post('/api/auth/setup', async (req, res) => {
+  try {
+    if (!verifyCsrfHeaders(req)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: '허용되지 않은 요청 출처입니다.' });
+      return;
+    }
+    const ip = req.ip || 'unknown';
+    const rate = checkRateLimit(ip);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: 'RATE_LIMITED',
+        message: `요청이 너무 많습니다. ${rate.retryAfterSec}초 후 다시 시도해 주세요.`
+      });
+      return;
+    }
+
+    if (isEnvPasswordConfigured()) {
+      res.status(403).json({
+        error: 'ENV_OVERRIDE',
+        message: '환경 변수 ADMIN_PASSWORD가 이미 설정되어 있습니다. 해당 비밀번호로 로그인해 주세요.'
+      });
+      return;
+    }
+
+    const existing = await getClaimedAdminAuth();
+    if (existing) {
+      res.status(409).json({
+        error: 'ALREADY_CLAIMED',
+        message: '관리자 비밀번호가 이미 설정되어 있습니다. 로그인 화면에서 입력해 주세요.'
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (password.length < 4) {
+      res.status(400).json({
+        error: 'WEAK_PASSWORD',
+        message: '관리자 비밀번호는 최소 4자 이상으로 설정해 주세요.'
+      });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+    const now = new Date().toISOString();
+
+    const claimedOk = await store.setAdminAuth(hash, salt, now, true);
+    if (!claimedOk) {
+      res.status(409).json({
+        error: 'ALREADY_CLAIMED',
+        message: '관리자 비밀번호가 이미 설정되어 있습니다. 로그인 화면에서 입력해 주세요.'
+      });
+      return;
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashToken(rawToken);
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+    await store.createSession(tokenHash, expiresAt, Date.now());
+
+    clearFailedAttempts(ip);
+    const signedToken = await signSessionToken(rawToken);
+    setSessionCookie(req, res, signedToken);
+    res.json({ authenticated: true, expiresAt, token: signedToken });
+  } catch (err) {
+    console.error('Auth setup error:', err);
+    res.status(500).json({ error: 'INTERNAL_ERROR', message: '초기 비밀번호 설정 중 오류가 발생했습니다.' });
   }
-  const ip = req.ip || 'unknown';
-  const rate = checkRateLimit(ip);
-  if (!rate.allowed) {
-    res.status(429).json({
-      error: 'RATE_LIMITED',
-      message: `요청이 너무 많습니다. ${rate.retryAfterSec}초 후 다시 시도해 주세요.`
-    });
-    return;
-  }
-
-  if (isEnvPasswordConfigured()) {
-    res.status(403).json({
-      error: 'ENV_OVERRIDE',
-      message: '환경 변수 ADMIN_PASSWORD가 이미 설정되어 있습니다. 해당 비밀번호로 로그인해 주세요.'
-    });
-    return;
-  }
-
-  const existing = getClaimedAdminAuth();
-  if (existing) {
-    res.status(409).json({
-      error: 'ALREADY_CLAIMED',
-      message: '관리자 비밀번호가 이미 설정되어 있습니다. 로그인 화면에서 입력해 주세요.'
-    });
-    return;
-  }
-
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (password.length < 4) {
-    res.status(400).json({
-      error: 'WEAK_PASSWORD',
-      message: '관리자 비밀번호는 최소 4자 이상으로 설정해 주세요.'
-    });
-    return;
-  }
-
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  const now = new Date().toISOString();
-
-  store.setAdminAuth(hash, salt, now, true);
-
-  const rawToken = crypto.randomBytes(32).toString('hex');
-  const tokenHash = hashToken(rawToken);
-  const expiresAt = Date.now() + SESSION_TTL_MS;
-  store.createSession(tokenHash, expiresAt, Date.now());
-
-  clearFailedAttempts(ip);
-  const signedToken = signSessionToken(rawToken);
-  setSessionCookie(req, res, signedToken);
-  res.json({ authenticated: true, expiresAt, token: signedToken });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  if (!verifyCsrfHeaders(req)) {
-    res.status(403).json({ error: 'FORBIDDEN', message: '허용되지 않은 요청 출처입니다.' });
-    return;
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    if (!verifyCsrfHeaders(req)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: '허용되지 않은 요청 출처입니다.' });
+      return;
+    }
+
+    const ip = req.ip || 'unknown';
+    const rate = checkRateLimit(ip);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: 'RATE_LIMITED',
+        message: `로그인 시도 횟수를 초과했습니다. ${rate.retryAfterSec}초 후 다시 시도해 주세요.`
+      });
+      return;
+    }
+
+    const envConfigured = isEnvPasswordConfigured();
+    const claimed = await getClaimedAdminAuth();
+    if (!envConfigured && !claimed) {
+      res.status(403).json({
+        error: 'SETUP_REQUIRED',
+        message: '초기 관리자 비밀번호가 아직 설정되지 않았습니다. 먼저 비밀번호를 설정해 주세요.'
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const valid = await verifyAdminPassword(password);
+    if (!valid) {
+      recordFailedAttempt(ip);
+      res.status(401).json({
+        error: 'INVALID_CREDENTIALS',
+        message: '비밀번호가 올바르지 않습니다. 다시 확인해 주세요.'
+      });
+      return;
+    }
+
+    clearFailedAttempts(ip);
+    await store.pruneExpiredSessions(Date.now());
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashToken(rawToken);
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+    await store.createSession(tokenHash, expiresAt, Date.now());
+
+    const signedToken = await signSessionToken(rawToken);
+    setSessionCookie(req, res, signedToken);
+    res.json({ authenticated: true, expiresAt, token: signedToken });
+  } catch (err) {
+    console.error('Auth login error:', err);
+    res.status(500).json({ error: 'INTERNAL_ERROR', message: '로그인 처리 중 오류가 발생했습니다.' });
   }
-
-  const ip = req.ip || 'unknown';
-  const rate = checkRateLimit(ip);
-  if (!rate.allowed) {
-    res.status(429).json({
-      error: 'RATE_LIMITED',
-      message: `로그인 시도 횟수를 초과했습니다. ${rate.retryAfterSec}초 후 다시 시도해 주세요.`
-    });
-    return;
-  }
-
-  const envConfigured = isEnvPasswordConfigured();
-  const claimed = getClaimedAdminAuth();
-  if (!envConfigured && !claimed) {
-    res.status(403).json({
-      error: 'SETUP_REQUIRED',
-      message: '초기 관리자 비밀번호가 아직 설정되지 않았습니다. 먼저 비밀번호를 설정해 주세요.'
-    });
-    return;
-  }
-
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (!verifyAdminPassword(password)) {
-    recordFailedAttempt(ip);
-    res.status(401).json({
-      error: 'INVALID_CREDENTIALS',
-      message: '비밀번호가 올바르지 않습니다. 다시 확인해 주세요.'
-    });
-    return;
-  }
-
-  clearFailedAttempts(ip);
-  store.pruneExpiredSessions(Date.now());
-
-  const rawToken = crypto.randomBytes(32).toString('hex');
-  const tokenHash = hashToken(rawToken);
-  const expiresAt = Date.now() + SESSION_TTL_MS;
-  store.createSession(tokenHash, expiresAt, Date.now());
-
-  const signedToken = signSessionToken(rawToken);
-  setSessionCookie(req, res, signedToken);
-  res.json({ authenticated: true, expiresAt, token: signedToken });
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  if (!verifyCsrfHeaders(req)) {
-    res.status(403).json({ error: 'FORBIDDEN', message: '허용되지 않은 요청 출처입니다.' });
-    return;
+app.post('/api/auth/logout', async (req, res) => {
+  try {
+    if (!verifyCsrfHeaders(req)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: '허용되지 않은 요청 출처입니다.' });
+      return;
+    }
+    const session = await getActiveSession(req);
+    if (session) {
+      await store.deleteSession(session.tokenHash);
+    }
+    clearSessionCookie(req, res);
+    res.json({ authenticated: false });
+  } catch (err) {
+    console.error('Auth logout error:', err);
+    res.status(500).json({ error: 'INTERNAL_ERROR', message: '로그아웃 처리 중 오류가 발생했습니다.' });
   }
-  const session = getActiveSession(req);
-  if (session) {
-    store.deleteSession(session.tokenHash);
-  }
-  clearSessionCookie(req, res);
-  res.json({ authenticated: false });
 });
 
-app.post('/api/admin/change-password', requireAdmin, (req, res) => {
-  if (isEnvPasswordConfigured()) {
-    res.status(400).json({
-      error: 'ENV_OVERRIDE',
-      message: '현재 환경 변수(ADMIN_PASSWORD)로 비밀번호가 관리되고 있습니다. 비밀번호를 바꾸려면 실행 환경의 ADMIN_PASSWORD 값을 수정해 주세요.'
-    });
-    return;
+app.post('/api/admin/change-password', requireAdmin, async (req, res) => {
+  try {
+    if (isEnvPasswordConfigured()) {
+      res.status(400).json({
+        error: 'ENV_OVERRIDE',
+        message: '현재 환경 변수(ADMIN_PASSWORD)로 비밀번호가 관리되고 있습니다. 비밀번호를 바꾸려면 실행 환경의 ADMIN_PASSWORD 값을 수정해 주세요.'
+      });
+      return;
+    }
+
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    const valid = await verifyAdminPassword(currentPassword);
+    if (!valid) {
+      res.status(401).json({ error: 'INVALID_CREDENTIALS', message: '현재 비밀번호가 일치하지 않습니다.' });
+      return;
+    }
+    if (newPassword.length < 4) {
+      res.status(400).json({ error: 'WEAK_PASSWORD', message: '새 비밀번호는 최소 4자 이상이어야 합니다.' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(newPassword, salt, 64).toString('hex');
+    const now = new Date().toISOString();
+    await store.setAdminAuth(hash, salt, now, false);
+
+    res.json({ ok: true, message: '관리자 비밀번호가 변경되었습니다.' });
+  } catch (err) {
+    console.error('Change password error:', err);
+    res.status(500).json({ error: 'INTERNAL_ERROR', message: '비밀번호 변경 중 오류가 발생했습니다.' });
   }
-
-  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-
-  if (!verifyAdminPassword(currentPassword)) {
-    res.status(401).json({ error: 'INVALID_CREDENTIALS', message: '현재 비밀번호가 일치하지 않습니다.' });
-    return;
-  }
-  if (newPassword.length < 4) {
-    res.status(400).json({ error: 'WEAK_PASSWORD', message: '새 비밀번호는 최소 4자 이상이어야 합니다.' });
-    return;
-  }
-
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(newPassword, salt, 64).toString('hex');
-  const now = new Date().toISOString();
-  store.setAdminAuth(hash, salt, now, false);
-
-  res.json({ ok: true, message: '관리자 비밀번호가 변경되었습니다.' });
 });
 
 // --- Admin Portfolio Management ---
-app.get('/api/admin/portfolio', requireAdmin, (_req, res) => {
+app.get('/api/admin/portfolio', requireAdmin, async (_req, res) => {
   try {
-    const data = getAllPortfolioData(true);
+    const data = await getAllPortfolioData(true);
     res.json(data);
   } catch (err) {
     console.error('Failed to read admin portfolio:', err);
@@ -708,7 +829,7 @@ app.get('/api/admin/portfolio', requireAdmin, (_req, res) => {
   }
 });
 
-app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
+app.put('/api/admin/portfolio', requireAdmin, async (req, res) => {
   try {
     const body = req.body || {};
     const now = new Date().toISOString();
@@ -775,10 +896,10 @@ app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
     }
 
     if (configEntries.length > 0) {
-      store.upsertSiteConfig(configEntries, now);
+      await store.upsertSiteConfig(configEntries, now);
     }
 
-    const updated = getAllPortfolioData(true);
+    const updated = await getAllPortfolioData(true);
     res.json(updated);
   } catch (err) {
     console.error('Failed to update site config:', err);
@@ -786,7 +907,7 @@ app.put('/api/admin/portfolio', requireAdmin, (req, res) => {
   }
 });
 
-app.post('/api/admin/projects', requireAdmin, (req, res) => {
+app.post('/api/admin/projects', requireAdmin, async (req, res) => {
   try {
     const incoming = req.body || {};
     if (!incoming.title || !incoming.category) {
@@ -795,7 +916,7 @@ app.post('/api/admin/projects', requireAdmin, (req, res) => {
     }
 
     const sortOrder =
-      typeof incoming.sortOrder === 'number' ? incoming.sortOrder : store.getNextProjectSortOrder();
+      typeof incoming.sortOrder === 'number' ? incoming.sortOrder : await store.getNextProjectSortOrder();
     const id =
       incoming.id && typeof incoming.id === 'string' && /^[a-zA-Z0-9_-]{2,40}$/.test(incoming.id)
         ? incoming.id
@@ -830,19 +951,19 @@ app.post('/api/admin/projects', requireAdmin, (req, res) => {
       isFeaturedOnHome
     });
 
-    store.createProject(project, new Date().toISOString());
+    await store.createProject(project, new Date().toISOString());
 
-    res.status(201).json({ project, portfolio: getAllPortfolioData(true) });
+    res.status(201).json({ project, portfolio: await getAllPortfolioData(true) });
   } catch (err) {
     console.error('Failed to create project:', err);
     res.status(500).json({ error: 'CREATE_FAILED', message: '작품 추가 중 오류가 발생했습니다.' });
   }
 });
 
-app.put('/api/admin/projects/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/projects/:id', requireAdmin, async (req, res) => {
   try {
     const id = String(req.params.id || '');
-    const existing = store.getProjectMeta(id);
+    const existing = await store.getProjectMeta(id);
 
     if (!existing) {
       res.status(404).json({ error: 'NOT_FOUND', message: '수정할 작품을 찾을 수 없습니다.' });
@@ -874,31 +995,31 @@ app.put('/api/admin/projects/:id', requireAdmin, (req, res) => {
       isFeaturedOnHome
     });
 
-    store.updateProject(project, new Date().toISOString());
+    await store.updateProject(project, new Date().toISOString());
 
-    res.json({ project, portfolio: getAllPortfolioData(true) });
+    res.json({ project, portfolio: await getAllPortfolioData(true) });
   } catch (err) {
     console.error('Failed to update project:', err);
     res.status(500).json({ error: 'UPDATE_FAILED', message: '작품 수정 중 오류가 발생했습니다.' });
   }
 });
 
-app.delete('/api/admin/projects/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/projects/:id', requireAdmin, async (req, res) => {
   try {
     const id = String(req.params.id || '');
-    const deleted = store.deleteProject(id);
+    const deleted = await store.deleteProject(id);
     if (!deleted) {
       res.status(404).json({ error: 'NOT_FOUND', message: '삭제할 작품을 찾을 수 없습니다.' });
       return;
     }
-    res.json({ ok: true, portfolio: getAllPortfolioData(true) });
+    res.json({ ok: true, portfolio: await getAllPortfolioData(true) });
   } catch (err) {
     console.error('Failed to delete project:', err);
     res.status(500).json({ error: 'DELETE_FAILED', message: '작품 삭제 중 오류가 발생했습니다.' });
   }
 });
 
-app.put('/api/admin/projects-reorder', requireAdmin, (req, res) => {
+app.put('/api/admin/projects-reorder', requireAdmin, async (req, res) => {
   try {
     const orderedIds = req.body?.orderedIds;
     if (!Array.isArray(orderedIds)) {
@@ -906,8 +1027,8 @@ app.put('/api/admin/projects-reorder', requireAdmin, (req, res) => {
       return;
     }
     const cleanIds = orderedIds.filter((id) => typeof id === 'string');
-    store.reorderProjects(cleanIds, new Date().toISOString());
-    res.json({ ok: true, portfolio: getAllPortfolioData(true) });
+    await store.reorderProjects(cleanIds, new Date().toISOString());
+    res.json({ ok: true, portfolio: await getAllPortfolioData(true) });
   } catch (err) {
     console.error('Failed to reorder projects:', err);
     res.status(500).json({ error: 'REORDER_FAILED', message: '작품 순서 저장에 실패했습니다.' });
@@ -924,6 +1045,22 @@ app.get('/api/admin/media/limits', requireAdmin, (_req, res) => {
     availableDiskBytes = null;
   }
 
+  let storageNotice =
+    '현재 서버의 uploads 폴더에 저장되며, 단일 HTTP 요청 프록시 제한(32MB)을 넘지 않도록 4MB 단위로 분할 업로드됩니다. 단, 컨테이너 재배포 시 로컬 파일이 초기화될 수 있는 환경에서는 대용량 영상은 YouTube/Vimeo 또는 외부 스토리지 링크 사용을 권장합니다.';
+
+  if (IS_VERCEL) {
+    if (store.backend === 'redis' && VERCEL_BLOB_TOKEN) {
+      storageNotice =
+        '현재 Upstash Redis(데이터베이스) 및 Vercel Blob(미디어 파일) 영구 공유 저장소가 연결되어 있어, 여러 서버리스 인스턴스에서도 수정 사항과 업로드 파일이 안정적으로 유지됩니다.';
+    } else if (store.backend === 'redis') {
+      storageNotice =
+        '현재 Upstash Redis가 연결되어 텍스트/콘텐츠 수정 사항은 모든 서버리스 인스턴스에서 일관되게 유지됩니다. 다만 Vercel Blob이 아직 연결되지 않아 직접 업로드한 파일은 /tmp 임시 저장소에 보관되므로, 이미지/영상도 영구 보관하려면 Vercel Blob(BLOB_READ_WRITE_TOKEN)을 연결하거나 외부 URL 사용을 권장합니다.';
+    } else {
+      storageNotice =
+        '현재 Vercel 서버리스 환경(/tmp 임시 저장소)에서 실행 중입니다. 여러 서버리스 컨테이너 간 파일과 DB가 공유되지 않아 새로고침 시 이전 내용과 수정 내용이 번갈아 보일 수 있으므로, Vercel 대시보드 Storage에서 Upstash Redis(및 미디어용 Vercel Blob)를 연결해 주세요.';
+    }
+  }
+
   res.json({
     imageMaxBytes: IMAGE_LIMIT_INFO.bytes,
     videoMaxBytes: VIDEO_LIMIT_INFO.bytes,
@@ -936,15 +1073,16 @@ app.get('/api/admin/media/limits', requireAdmin, (_req, res) => {
     allowedVideoExtensions: ALLOWED_VIDEO_EXTS,
     availableDiskBytes,
     ffmpegAvailable,
-    storageNotice: IS_VERCEL
-      ? '현재 Vercel 서버리스 환경(/tmp 임시 저장소)에서 실행 중입니다. 요청 크기 제한(4.5MB)을 회피하기 위해 2MB 단위로 분할 업로드되지만, 서버리스 특성상 재배포 또는 콜드 스타트 시 /tmp 파일과 DB 변경 사항이 초기화될 수 있으므로 대용량 영상이나 영구 보관 미디어는 YouTube/Vimeo 또는 외부 스토리지 URL 연결을 권장합니다.'
-      : '현재 서버의 uploads 폴더에 저장되며, 단일 HTTP 요청 프록시 제한(32MB)을 넘지 않도록 4MB 단위로 분할 업로드됩니다. 단, 컨테이너 재배포 시 로컬 파일이 초기화될 수 있는 환경에서는 대용량 영상은 YouTube/Vimeo 또는 외부 스토리지 링크 사용을 권장합니다.'
+    storageBackend: store.backend,
+    storagePersistent: store.isSharedPersistent,
+    isVercel: IS_VERCEL,
+    storageNotice
   });
 });
 
-app.get('/api/admin/media', requireAdmin, (_req, res) => {
+app.get('/api/admin/media', requireAdmin, async (_req, res) => {
   try {
-    const uploaded = store.listMediaAssets();
+    const uploaded = await store.listMediaAssets();
     const builtin = listBuiltinMediaAssets();
     res.json({ assets: [...uploaded, ...builtin] });
   } catch (err) {
@@ -1116,13 +1254,20 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
     }
 
     const finalStat = fs.statSync(finalPath);
-    const newUrl = `/uploads/${finalFilename}`;
+    let newUrl = `/uploads/${finalFilename}`;
+    if (VERCEL_BLOB_TOKEN) {
+      const blobUrl = await uploadFileToVercelBlob(finalPath, finalFilename, finalMime);
+      if (blobUrl) {
+        newUrl = blobUrl;
+        if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
+      }
+    }
     const now = new Date().toISOString();
 
     if (sess.replaceId) {
       if (sess.replaceId.startsWith('builtin:')) {
         const oldUrl = sess.replaceId.slice('builtin:'.length);
-        store.insertMediaAsset({
+        await store.insertMediaAsset({
           id: finalId,
           filename: finalFilename,
           originalName: sess.originalName,
@@ -1133,7 +1278,7 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
           compressed,
           createdAt: now
         });
-        replaceUrlReferencesInDb(oldUrl, newUrl);
+        await replaceUrlReferencesInDb(oldUrl, newUrl);
         res.status(201).json({
           asset: {
             id: finalId,
@@ -1148,19 +1293,20 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
             source: 'upload'
           },
           replacedUrl: oldUrl,
-          portfolio: getAllPortfolioData(true)
+          portfolio: await getAllPortfolioData(true)
         });
         return;
       }
 
-      const oldAsset = store.getMediaAsset(sess.replaceId);
+      const oldAsset = await store.getMediaAsset(sess.replaceId);
 
       if (oldAsset) {
         const oldPath = path.resolve(UPLOADS_DIR, path.basename(oldAsset.filename));
         if (oldPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(oldPath)) {
           fs.unlinkSync(oldPath);
         }
-        store.updateMediaAsset(oldAsset.id, {
+        await deleteFileFromVercelBlob(oldAsset.url);
+        await store.updateMediaAsset(oldAsset.id, {
           filename: finalFilename,
           originalName: sess.originalName,
           url: newUrl,
@@ -1170,7 +1316,7 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
           compressed,
           createdAt: now
         });
-        replaceUrlReferencesInDb(oldAsset.url, newUrl);
+        await replaceUrlReferencesInDb(oldAsset.url, newUrl);
         res.json({
           asset: {
             id: oldAsset.id,
@@ -1185,13 +1331,13 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
             source: 'upload'
           },
           replacedUrl: oldAsset.url,
-          portfolio: getAllPortfolioData(true)
+          portfolio: await getAllPortfolioData(true)
         });
         return;
       }
     }
 
-    store.insertMediaAsset({
+    await store.insertMediaAsset({
       id: finalId,
       filename: finalFilename,
       originalName: sess.originalName,
@@ -1228,7 +1374,7 @@ app.post('/api/admin/media/upload-complete', requireAdmin, async (req, res) => {
   }
 });
 
-app.post('/api/admin/media/upload', requireAdmin, singleUploadMulter.single('file'), (req, res) => {
+app.post('/api/admin/media/upload', requireAdmin, singleUploadMulter.single('file'), async (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: 'NO_FILE', message: '업로드할 파일이 없습니다.' });
     return;
@@ -1272,11 +1418,18 @@ app.post('/api/admin/media/upload', requireAdmin, singleUploadMulter.single('fil
     }
 
     fs.renameSync(tmpPath, destPath);
-    const url = `/uploads/${filename}`;
+    let url = `/uploads/${filename}`;
+    if (VERCEL_BLOB_TOKEN) {
+      const blobUrl = await uploadFileToVercelBlob(destPath, filename, req.file.mimetype);
+      if (blobUrl) {
+        url = blobUrl;
+        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+      }
+    }
     const safeName = sanitizeOriginalFilename(req.file.originalname);
     const now = new Date().toISOString();
 
-    store.insertMediaAsset({
+    await store.insertMediaAsset({
       id,
       filename,
       originalName: safeName,
@@ -1315,7 +1468,7 @@ app.post('/api/admin/media/:id/compress', requireAdmin, async (req, res) => {
     return;
   }
   const id = String(req.params.id || '');
-  const asset = store.getMediaAsset(id);
+  const asset = await store.getMediaAsset(id);
 
   if (!asset || asset.mediaType !== 'video') {
     res.status(404).json({ error: 'NOT_FOUND', message: '압축할 업로드 영상 파일을 찾을 수 없습니다.' });
@@ -1342,7 +1495,7 @@ app.post('/api/admin/media/:id/compress', requireAdmin, async (req, res) => {
     const now = new Date().toISOString();
 
     fs.unlinkSync(inputPath);
-    store.updateMediaAsset(asset.id, {
+    await store.updateMediaAsset(asset.id, {
       filename: newFilename,
       url: newUrl,
       mimeType: 'video/mp4',
@@ -1351,12 +1504,12 @@ app.post('/api/admin/media/:id/compress', requireAdmin, async (req, res) => {
       createdAt: now
     });
 
-    replaceUrlReferencesInDb(asset.url, newUrl);
+    await replaceUrlReferencesInDb(asset.url, newUrl);
     res.json({
       ok: true,
       newUrl,
       sizeBytes: stat.size,
-      portfolio: getAllPortfolioData(true)
+      portfolio: await getAllPortfolioData(true)
     });
   } catch (err) {
     if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
@@ -1365,7 +1518,7 @@ app.post('/api/admin/media/:id/compress', requireAdmin, async (req, res) => {
   }
 });
 
-app.delete('/api/admin/media/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/media/:id', requireAdmin, async (req, res) => {
   try {
     const id = String(req.params.id || '');
     if (id.startsWith('builtin:')) {
@@ -1376,7 +1529,7 @@ app.delete('/api/admin/media/:id', requireAdmin, (req, res) => {
       return;
     }
 
-    const row = store.getMediaAsset(id);
+    const row = await store.getMediaAsset(id);
 
     if (!row) {
       res.status(404).json({ error: 'NOT_FOUND', message: '삭제할 미디어를 찾을 수 없습니다.' });
@@ -1387,8 +1540,9 @@ app.delete('/api/admin/media/:id', requireAdmin, (req, res) => {
     if (filePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
+    await deleteFileFromVercelBlob(row.url);
 
-    store.deleteMediaAsset(id);
+    await store.deleteMediaAsset(id);
     res.json({ ok: true });
   } catch (err) {
     console.error('Failed to delete media:', err);
